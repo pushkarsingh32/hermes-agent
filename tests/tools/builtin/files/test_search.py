@@ -694,3 +694,53 @@ def test_remote_msys_shaped_executable_is_not_rewritten_as_controller_path():
     assert result.files
     assert "'/c/remote-tools/rg' --files" in rg_commands[0]
     assert "C:/remote-tools/rg" not in rg_commands[0]
+
+
+@pytest.mark.parametrize("native", ["1", "0"], ids=["native", "shell"])
+@pytest.mark.parametrize("target,glob", [("content", None), ("files", "*.txt"), ("files", "*")])
+def test_offset_pages_tile_one_ordered_list(tmp_path, monkeypatch, native, target, glob):
+    """rg walks in parallel, so without a sort each page was cut from a differently ordered list.
+    ``*`` also matches the directories, which are merged into rg's file list."""
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
+    root = tmp_path / "tree"
+    for d in range(16):
+        (root / f"d{d:02d}").mkdir(parents=True)
+        for f in range(12):
+            (root / f"d{d:02d}" / f"f{f:02d}.txt").write_text("needle one\nneedle two\n")
+    extra = [root / "d00-a.txt"] + ([] if os.name == "nt" else [root / "d00\\b.txt"])  # sort after d00/*, before d01
+    for name in extra:
+        name.write_text("needle one\nneedle two\n")
+    for i, entry in enumerate(sorted(root.rglob("*"))):  # newest-first is the reverse of path order
+        os.utime(entry, (1_700_000_000 + i, 1_700_000_000 + i))
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(root)), cwd=str(root))
+    if not ops.shell.has_command("rg"):
+        pytest.skip("the grep and find fallbacks do not walk in parallel")
+    total = (16 * 12 + len(extra)) * (2 if target == "content" else 1) + (16 if glob == "*" else 0)
+
+    def fetch(offset, limit=25):
+        if target == "files":
+            return ops.search(glob, str(root), target="files", limit=limit, offset=offset).files
+        res = ops.search("needle", str(root), target="content", limit=limit, offset=offset)
+        return [(m.path, m.line_number) for m in res.matches]
+
+    full = fetch(0, limit=total)
+    assert len(full) == total
+    for _ in range(3):
+        assert [row for offset in range(0, total, 25) for row in fetch(offset)] == full
+
+
+@pytest.mark.parametrize(("root", "sorted_walk"), [
+    ("/", False), ("/home", False), ("/home/u", False), (".", False), ("/home/u/project", True)])
+@pytest.mark.parametrize("target", ["content", "files"])
+def test_remote_root_and_home_keep_the_fast_walk(root, sorted_walk, target):
+    """A sorted walk uses one thread, so on Docker or SSH a search from ``/`` or that machine's home stays unsorted."""
+    def respond(command, _kwargs):
+        if "$HOME" in command:
+            return {"output": "/home/u\n", "returncode": 0}
+        return {"output": "exists\n/usr/bin/rg\n" if "test -e" in command or "command -v" in command else "", "returncode": 0}
+
+    env = _StubSearchEnv(respond)
+    env.cwd = "/home/u"
+    ShellFileOperations(env).search("needle", path=root, target=target)
+    walk = next(c for c in env.commands if "--files --color" in c or "--no-heading" in c)
+    assert ("--sort=path" in walk) is sorted_walk
