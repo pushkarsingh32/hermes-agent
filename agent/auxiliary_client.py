@@ -3833,7 +3833,7 @@ def _quarantine_fallback_candidate(
     _mark_provider_unhealthy(
         fb_provider or fb_label, ttl=fallback_candidate_quarantine_ttl(reason),
         base_url=base_url, reason=reason or "stale fallback credential",
-        model=model if reason in (aux_errors.MODEL_NOT_FOUND, aux_errors.MODEL_INCOMPATIBLE) else None,
+        model=model if reason in (aux_errors.MODEL_NOT_FOUND, aux_errors.MODEL_INCOMPATIBLE, aux_errors.PLAN_LIMIT) else None,
         credential=credential)
     why = f"is out of capacity ({reason})" if reason else "has a stale/unrefreshable credential"
     logger.warning("Auxiliary %s%s: fallback candidate %s %s (%s) — skipping to next fallback",
@@ -7543,11 +7543,13 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     chain, explicit: main-agent-model net). Returns the response or None.
     Every fallback label except auth bypasses the explicit-provider gate: the provider cannot serve
     this request regardless of user intent. An auth error from an explicit provider may only use the
-    task's own configured fallback_chain; it never implies an unconfigured provider hop."""
+    task's own configured fallback_chain; it never implies an unconfigured provider hop. A Nous plan limit
+    takes that chain, then the chat's own model: other backups follow ``fallback.on_usage_window``."""
     task, tag, resolved_provider, first_err = route.task, route.tag, route.resolved_provider, failure.error
     is_auto = resolved_provider in {"auto", "", None}
     reason = aux_errors.fallback_label(failure, rung_spent=rung_spent)
     is_capacity_error = reason not in (None, aux_errors.AUTH_ERROR)
+    plan_limit = reason == aux_errors.PLAN_LIMIT
     task_chain = _get_auxiliary_task_config(task).get("fallback_chain") if task else None
     has_task_fallback_chain = isinstance(task_chain, list) and bool(task_chain)
     explicit_auth_with_task_chain = (
@@ -7585,24 +7587,19 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
         if reason == "payment error" and _custom_health_base_url(resolved_provider, route.base_info)
         else None
     )
-    fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-        task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-        failed_base_url=route.base_info, failure_scope=_chain_failure_scope,
-        failed_credential=failed_credential)
-    if fb_client is None and is_auto:
-        fb_client, fb_model, fb_label = _try_main_fallback_chain(
-            task, resolved_provider or "auto", reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope,
-            failed_credential=failed_credential)
+    failed: dict[str, Any] = dict(
+        reason=reason, failed_model=_chain_failed_model, failed_base_url=route.base_info,
+        failure_scope=_chain_failure_scope, failed_credential=failed_credential)
+    fb_client, fb_model, fb_label = _try_configured_fallback_chain(task, resolved_provider or "auto", **failed)
+    chat_model = functools.partial(_try_main_agent_model_fallback, "nous" if plan_limit else resolved_provider, task, **failed)
+    if fb_client is None and is_auto and not plan_limit:
+        fb_client, fb_model, fb_label = _try_main_fallback_chain(task, resolved_provider or "auto", **failed)
         if fb_client is None:
             fb_client, fb_model, fb_label = _try_payment_fallback(
                 resolved_provider, task, reason=reason, failed_base_url=route.base_info,
                 failure_scope=_chain_failure_scope, main_runtime=route.main_runtime)
     elif fb_client is None and not explicit_auth_with_task_chain:
-        fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
-            resolved_provider, task, reason=reason, failed_model=_chain_failed_model,
-            failed_base_url=route.base_info, failure_scope=_chain_failure_scope,
-            failed_credential=failed_credential)
+        fb_client, fb_model, fb_label = chat_model()
     # Ordered walk (#106367): a candidate returning None was quarantined (dead credential, capacity error such as a 429),
     # so re-walking the CONFIGURED chains reaches the next entry, then discovery; selectors skip tried lanes (a moved
     # quarantine cannot hide later entries), a repeat lane ends it. Exhaustion raises the PRIMARY error: restore its route.
@@ -7624,7 +7621,10 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
             break
         fb_client, fb_model, fb_label = _next_fallback_after_quarantine(
             task, resolved_provider, is_auto, route, _chain_failed_model, _chain_failure_scope,
-            task_chain_only=explicit_auth_with_task_chain, skip_lanes=tried_lanes, failed_credential=failed_credential)
+            task_chain_only=explicit_auth_with_task_chain or plan_limit, skip_lanes=tried_lanes,
+            failed_credential=failed_credential)
+        if fb_client is None and plan_limit:
+            fb_client, fb_model, fb_label = chat_model()
     # All fallback layers exhausted: one user-visible warning (#26882), then the caller re-raises.
     logger.warning("Auxiliary %s%s: %s on %s and all fallbacks exhausted "
                    "(fallback_chain + main agent model). Raising the primary error.",

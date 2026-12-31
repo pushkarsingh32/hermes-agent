@@ -17,6 +17,7 @@ from utils import base_url_host_matches
 _R = FailoverReason
 AUTH_ERROR, PAYMENT_ERROR, MODEL_INCOMPATIBLE = "auth error", "payment error", "model incompatible with route"
 MODEL_NOT_FOUND = "model not found"
+PLAN_LIMIT = "plan limit"  # a Nous usage window ran out and the user did not opt in to other models
 # The request's own shape failed: another provider only helps once a parameter rung changed the request.
 _REQUEST_SHAPE = frozenset({
     _R.format_error, _R.role_alternation, _R.multimodal_tool_content_unsupported, _R.reasoning_mandatory,
@@ -101,6 +102,10 @@ def fallback_label(failure: Failure, *, rung_spent: bool = False) -> Optional[st
     structured = "structured provider error" if context.get("statusless_structured") else None
     if context.get("hook_declines_fallback"):
         return None
+    if context.get("usage_window"):
+        from agent.turn_recovery import _fallback_on_usage_window  # late: the turn loop is not on this import path
+        if not _fallback_on_usage_window():
+            return PLAN_LIMIT
     if benches_provider(verdict):
         return PAYMENT_ERROR
     if reason is _R.timeout:
